@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -248,7 +249,26 @@ public class CytoscapJSToRenderableDiagramConverter {
                 continue;
             }
             List<JsonNode> edgesForReaction = reactionIdToEdges.get(reactionDbId);
-            HyperEdge edge = convertEdges(edgesForReaction, reactionNode, idToRenderable);
+            // One malformed reaction (e.g. edges to a missing hub node) should not fail the
+            // whole diagram: the slicer would then fall back to the old diagram XML and lose
+            // every other reaction drawn since.
+            HyperEdge edge = null;
+            try {
+                edge = convertEdges(edgesForReaction, reactionNode, idToRenderable);
+            }
+            catch (Exception e) {
+                logger.error("Failed to convert reaction " + reactionDbId + ". Skipping it.", e);
+                RenderableRegistry.getRegistry().clear();
+                RenderableRegistry.getRegistry().registerAll(diagram);
+                continue;
+            }
+            if (edge == null) {
+                // No input, output or position: there is nowhere to draw it
+                logger.error("Reaction " + reactionDbId + " has no resolvable node or position. Skipping it.");
+                RenderableRegistry.getRegistry().clear();
+                RenderableRegistry.getRegistry().registerAll(diagram);
+                continue;
+            }
             diagram.addComponent(edge);
         }
         // Now handle flow lines
@@ -545,8 +565,44 @@ public class CytoscapJSToRenderableDiagramConverter {
             padBackboneAroundPosition(backbonePoints, hyperEdge);
             hyperEdge.setBackbonePoints(backbonePoints);
         }
+        else if (!buildStandaloneBackbone(hyperEdge, reactionNode))
+            return null;
 
         return hyperEdge;
+    }
+
+    /**
+     * A reaction with neither an input nor an output that can be resolved (e.g. drawn with only a catalyst,
+     * or all its input/output edges point to missing nodes) gets no backbone from processIOEdges(). Draw it
+     * as a short horizontal backbone at the reaction node's position, so that it stays visible in the
+     * diagram and curators can see that something is wrong, instead of being dropped silently.
+     * If the reaction node has no position, the centroid of its catalysts, activators and inhibitors is used.
+     * @return false if there is no position to draw the reaction at.
+     */
+    private boolean buildStandaloneBackbone(HyperEdge hyperEdge, JsonNode reactionNode) {
+        Point position = null;
+        JsonNode positionNode = reactionNode.path("position");
+        if (positionNode.has("x") && positionNode.has("y"))
+            position = new Point((int) positionNode.path("x").asDouble(),
+                                 (int) positionNode.path("y").asDouble());
+        else {
+            List<Object> regulators = new ArrayList<>();
+            regulators.addAll(hyperEdge.getHelperNodes());
+            regulators.addAll(hyperEdge.getActivatorNodes());
+            regulators.addAll(hyperEdge.getInhibitorNodes());
+            position = centroid(regulators);
+        }
+        if (position == null)
+            return false;
+        logger.error("Reaction {} has no resolvable input or output. Drawing it as a standalone reaction at ({}, {}).",
+                     hyperEdge.getReactomeId(), position.x, position.y);
+        List<Point> backbone = new ArrayList<>();
+        backbone.add(new Point(position.x - REACTION_STUB_LENGTH, position.y));
+        backbone.add(position);
+        backbone.add(new Point(position.x + REACTION_STUB_LENGTH, position.y));
+        hyperEdge.setPosition(position);
+        hyperEdge.setBackbonePoints(backbone);
+        return true;
     }
 
     /**
@@ -666,6 +722,28 @@ public class CytoscapJSToRenderableDiagramConverter {
                                 List<Point> backbonePoints) {
         if (ioEdges == null || ioEdges.isEmpty()) return;
 
+        // Drop edges whose points cannot be resolved, e.g. an edge pointing to a hub node
+        // ("<dbId>_input") that does not exist in the JSON. Otherwise a null point list
+        // gets into findSharedPoints() and throws NullPointerException, failing the whole diagram.
+        // An edge without a known node is also dropped: it cannot be attached to the reaction.
+        List<JsonNode> validEdges = new ArrayList<>();
+        Map<JsonNode, List<Point>> edgeToPoints = new IdentityHashMap<>();
+        for (JsonNode e : ioEdges) {
+            Integer nodeId = e.path("data").path(isInput ? "source" : "target").asInt();
+            List<Point> pts = positionsFromRelativeToAbsolute(e, reactionNode, idToRenderable);
+            if (pts == null || pts.isEmpty() || !(idToRenderable.get(nodeId) instanceof Node)) {
+                logger.error("Dropping {} edge {} of reaction {}: cannot resolve its node or points.",
+                        isInput ? "input" : "output",
+                        e.path("data").path("id").asText(),
+                        hyperEdge.getReactomeId());
+                continue;
+            }
+            validEdges.add(e);
+            edgeToPoints.put(e, pts);
+        }
+        ioEdges = validEdges;
+        if (ioEdges.isEmpty()) return;
+
         if (ioEdges.size() == 1) {
             JsonNode edge = ioEdges.get(0);
             Integer nodeId = edge.path("data").path(isInput ? "source" : "target").asInt();
@@ -693,7 +771,7 @@ public class CytoscapJSToRenderableDiagramConverter {
                 return;
             }
 
-            List<Point> points = positionsFromRelativeToAbsolute(edge, reactionNode, idToRenderable);
+            List<Point> points = edgeToPoints.get(edge);
             if (points != null && !points.isEmpty()) {
                 if (isInput) hyperEdge.setPosition(points.get(points.size() - 1));
                 if (!isInput) {
@@ -709,7 +787,7 @@ public class CytoscapJSToRenderableDiagramConverter {
         else {
             List<List<Point>> groupedPoints = new ArrayList<>();
             for (JsonNode e : ioEdges)
-                groupedPoints.add(positionsFromRelativeToAbsolute(e, reactionNode, idToRenderable));
+                groupedPoints.add(edgeToPoints.get(e));
 
             List<Point> sharedPoints = findSharedPoints(groupedPoints);
             if (!sharedPoints.isEmpty()) { // This should always be true
@@ -785,12 +863,25 @@ public class CytoscapJSToRenderableDiagramConverter {
                                     Map<Integer, Renderable> idToRenderable) {
         if (edges == null || edges.isEmpty()) return;
 
+        // Keep points and nodes aligned: only take edges with both a known source node and
+        // resolvable points. Otherwise a null node is added to the reaction or the i-th points
+        // list belongs to a different node.
         List<List<Point>> helperPoints = new ArrayList<>();
+        List<Node> helperNodes = new ArrayList<>();
         for (JsonNode e : edges) {
+            Renderable src = idToRenderable.get(e.path("data").path("source").asInt());
             List<Point> pts = positionsFromRelativeToAbsolute(e, reactionNode, idToRenderable);
-            if (pts != null && pts.size() > 1)
-                helperPoints.add(pts.subList(0, pts.size() - 1)); // skip last point
+            if (!(src instanceof Node) || pts == null || pts.size() < 2) {
+                logger.error("Dropping {} edge {} of reaction {}: cannot resolve its source node or points.",
+                        type,
+                        e.path("data").path("id").asText(),
+                        hyperEdge.getReactomeId());
+                continue;
+            }
+            helperPoints.add(pts.subList(0, pts.size() - 1)); // skip last point
+            helperNodes.add((Node) src);
         }
+        if (helperNodes.isEmpty()) return;
 
         switch (type) {
             case "activator": 
@@ -804,11 +895,7 @@ public class CytoscapJSToRenderableDiagramConverter {
                 break;
         }
 
-        for (JsonNode e : edges) {
-            Integer srcId = e.path("data").path("source").asInt();
-            Renderable src = idToRenderable.get(srcId);
-            Node node = (src instanceof Node) ? (Node) src : null;
-
+        for (Node node : helperNodes) {
             switch (type) {
                 case "activator" : 
                     hyperEdge.addActivator(node);
@@ -820,9 +907,6 @@ public class CytoscapJSToRenderableDiagramConverter {
                     hyperEdge.addInhibitor(node);
                     break;
             }
-
-            if (src == null)
-                logger.error("Cannot find source node for {} edge id: {}", type, e.path("data").path("id").asText());
         }
     }
     
