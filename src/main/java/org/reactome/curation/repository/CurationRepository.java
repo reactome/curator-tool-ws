@@ -63,6 +63,7 @@ import org.reactome.server.graph.service.util.DatabaseObjectUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.annotation.ReadOnlyProperty;
 import org.springframework.data.neo4j.core.Neo4jClient;
 import org.springframework.data.neo4j.core.Neo4jTemplate;
 import org.springframework.data.neo4j.core.schema.Relationship;
@@ -182,6 +183,14 @@ public class CurationRepository {
                 // must be persisted here too, or a curator's edit is silently dropped.
                 if (field.getAnnotation(ReactomeTransient.class) != null
                         && !field.getName().equals(ReactomeJavaConstants.inferredFrom)) {
+                    continue;
+                }
+                // Escape @ReadOnlyProperty fields too: they are reverse views owned by another
+                // class and never sent by the curator client. E.g. Pathway.pathwayDiagrams is the
+                // INCOMING view of PathwayDiagram.representedPathway. Keeping it here made
+                // resetNode() delete PathwayDiagram-[:representedPathway]->Pathway whenever a
+                // Pathway was updated, and store() never recreated it (the field is always empty).
+                if (field.getAnnotation(ReadOnlyProperty.class) != null) {
                     continue;
                 }
                 if (field.getAnnotation(Relationship.class) != null) {
