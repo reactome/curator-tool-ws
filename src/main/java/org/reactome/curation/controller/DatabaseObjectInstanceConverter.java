@@ -151,7 +151,7 @@ public class DatabaseObjectInstanceConverter {
                 if (modifiedList == null) {
                     modifiedList = new ArrayList<>();
                 }
-                modifiedList.add(ie);
+                addInstanceEditIfAbsent(modifiedList, ie);
                 databaseObj.setModifiedList(modifiedList);
                 databaseObj.setModified(ie);
                 if (databaseObj instanceof Event && instance.isStructureModified()) {
@@ -159,7 +159,7 @@ public class DatabaseObjectInstanceConverter {
                     List<InstanceEdit> structureModified = event.getStructureModified();
                     if (structureModified == null)
                         structureModified = new ArrayList<>();
-                    structureModified.add(ie);
+                    addInstanceEditIfAbsent(structureModified, ie);
                     // Set it back regardless event has this property
                     event.setStructureModified(structureModified);
                 }
@@ -177,6 +177,24 @@ public class DatabaseObjectInstanceConverter {
         return databaseObj;
     }
     
+    /**
+     * Add ie to the passed list unless it is already there. InstanceEditManager reuses the same
+     * InstanceEdit for a person for a short period, so a second commit of the same instance within
+     * that window sends back a list that already contains ie (as a separate object with the same
+     * dbId). Appending it again would create a duplicate modifiedList/structureModified relationship.
+     */
+    private void addInstanceEditIfAbsent(List<InstanceEdit> ieList, InstanceEdit ie) {
+        if (ie.getDbId() != null) {
+            for (InstanceEdit existing : ieList) {
+                if (existing != null && ie.getDbId().equals(existing.getDbId()))
+                    return;
+            }
+        }
+        else if (ieList.contains(ie))
+            return;
+        ieList.add(ie);
+    }
+
     private void grepNewInstanceDbIds(SimpleInstance instance, Set<Long> dbIds) {
         if (instance.getAttributes() != null) {
             for (String attName : instance.getAttributes().keySet()) {
