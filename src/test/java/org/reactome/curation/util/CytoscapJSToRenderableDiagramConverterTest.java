@@ -4,10 +4,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.awt.Point;
+import java.awt.Rectangle;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import org.gk.render.RenderableCompartment;
 import org.gk.render.RenderablePathway;
 import org.gk.render.RenderableReaction;
 import org.junit.jupiter.api.BeforeAll;
@@ -227,5 +229,52 @@ class CytoscapJSToRenderableDiagramConverterTest {
                 .mapToInt(n -> r.getOutputStoichiometry((org.gk.render.Node) n)).max().getAsInt();
         assertEquals(2, inputStoichiometry);
         assertEquals(3, outputStoichiometry);
+    }
+
+    private static String compartmentNodes(String outerName, int textX, int textY, boolean withLabel) {
+        String nodes = "{\"data\":{\"id\":\"70101-outer\",\"displayName\":\"" + outerName + "\",\"textX\":" + textX +
+                ",\"textY\":" + textY + ",\"width\":1000,\"height\":800}," +
+                "\"position\":{\"x\":600,\"y\":500},\"classes\":\"Compartment outer\"}," +
+                "{\"data\":{\"id\":\"70101-inner\",\"width\":900,\"height\":700}," +
+                "\"position\":{\"x\":600,\"y\":500},\"classes\":\"Compartment inner\"}";
+        if (withLabel)
+            nodes += ",{\"data\":{\"id\":\"70101-outer-label\",\"compartmentId\":\"70101-outer\",\"displayName\":\"cytosol\"," +
+                     "\"width\":50,\"height\":12,\"textX\":0,\"textY\":0}," +
+                     "\"position\":{\"x\":225,\"y\":208},\"classes\":\"Compartment outer label\"}";
+        return String.join(",", nodes,
+                protein(1, 11L, 400, 400),
+                protein(2, 12L, 800, 400),
+                reaction(100L, 600, 400));
+    }
+
+    private RenderableCompartment convertCompartment(String nodes) throws Exception {
+        String edges = String.join(",",
+                edge("e1", 100L, "1", "reaction_100", "input"),
+                edge("e2", 100L, "reaction_100", "2", "output"));
+        List<RenderableCompartment> compartments = ((List<?>) convert(nodes, edges).getComponents()).stream()
+                .filter(RenderableCompartment.class::isInstance)
+                .map(RenderableCompartment.class::cast)
+                .collect(Collectors.toList());
+        assertEquals(1, compartments.size());
+        return compartments.get(0);
+    }
+
+    /**
+     * A diagram saved while compartments are in editing mode (e.g. WNT, 3858498, saved on 2026-11-23) has a
+     * label node "<id>-outer-label" with the compartment name, and a blank name in the outer node. The label
+     * node was used as the outer node, so the compartment got the label's size as its bounds.
+     */
+    @Test
+    void usesOuterNodeForCompartmentSavedInEditingMode() throws Exception {
+        RenderableCompartment compartment = convertCompartment(compartmentNodes("", -100, -50, true));
+        assertEquals("cytosol", compartment.getDisplayName());
+        // Coordinates are scaled down by 2
+        assertEquals(new Rectangle(50, 50, 500, 400), compartment.getBounds());
+        assertEquals(new Rectangle(75, 75, 450, 350), compartment.getInsets());
+        // The label is placed as if the frontend had folded it back (assignLabelToCompartment()):
+        // textX = 225 - 600 - 1000 / 2 - 50 / 2 = -900, textY = 208 - 500 - 800 / 2 - 12 / 2 - 2 = -700
+        RenderableCompartment folded = convertCompartment(compartmentNodes("cytosol", -900, -700, false));
+        assertEquals(folded.getBounds(), compartment.getBounds());
+        assertEquals(folded.getTextBounds(), compartment.getTextBounds());
     }
 }

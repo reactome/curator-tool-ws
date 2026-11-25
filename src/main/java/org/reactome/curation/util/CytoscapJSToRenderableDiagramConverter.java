@@ -79,6 +79,8 @@ public class CytoscapJSToRenderableDiagramConverter {
     // Absolute points of an edge collapsed from a chain through edge point nodes. Set by
     // collapseEdgePoints() and used by positionsFromRelativeToAbsolute().
     private static final String COLLAPSED_POINTS_KEY = "_collapsedPoints";
+    // Class of the temporary compartment label node created in compartment editing mode (LABEL_CLASS in the frontend)
+    private static final String COMPARTMENT_LABEL_CLASS = "label";
     
     @Autowired
     private ObjectMapper objectMapper;
@@ -1285,16 +1287,29 @@ public class CytoscapJSToRenderableDiagramConverter {
 //            }
             JsonNode innerNode = null;
             JsonNode outerNode = null;
+            // A diagram saved while compartments are in editing mode has a label node ("<id>-outer-label")
+            // holding the compartment's name, and the outer node's displayName is blank
+            // (see enableCompartmentEditing() in pathway-diagram-utils.ts of the frontend).
+            JsonNode labelNode = null;
             for (JsonNode node : nodes) {
                 String nodeId = node.path("data").path("id").asText();
-                if (nodeId.contains("-inner"))
+                List<String> classes = Arrays.asList(node.path("classes").asText("").trim().split("\\s+"));
+                if (classes.contains(COMPARTMENT_LABEL_CLASS) || nodeId.endsWith("-label"))
+                    labelNode = node;
+                else if (nodeId.contains("-inner"))
                     innerNode = node;
                 else
                     outerNode = node;
             }
+            if (outerNode == null) {
+                logger.error("Cannot find the outer node for compartment with id: " + compartmentId + ". Skipping it.");
+                continue;
+            }
             // Handle outer first
             JsonNode data = outerNode.path("data");
             String displayName = data.path("displayName").asText();
+            if (labelNode != null && displayName.isBlank())
+                displayName = labelNode.path("data").path("displayName").asText();
             Long compartmentDbId = this.compartmentNameToIdMap.get(displayName);
             if (compartmentDbId == null) {
                 logger.error("Skipping compartment with id: " + compartmentId + " and displayName: " + displayName);
@@ -1322,6 +1337,12 @@ public class CytoscapJSToRenderableDiagramConverter {
             // textX and textY are negative values and should not be scaled by zoom and pan
             double labelX = x + width / 2 + data.path("textX").asDouble();
             double labelY = y + height / 2 + data.path("textY").asDouble();
+            if (labelNode != null) {
+                // The label node may have been moved: use its position as assignLabelToCompartment() in the
+                // frontend does. Its position is the center of the label.
+                labelX = labelNode.path("position").path("x").asDouble() - labelNode.path("data").path("width").asDouble() / 2;
+                labelY = labelNode.path("position").path("y").asDouble() - labelNode.path("data").path("height").asDouble() / 2 - 2;
+            }
             compartment.setTextPosition((int)(labelX), (int)(labelY));
 
             // Calculate insets based on inner node
