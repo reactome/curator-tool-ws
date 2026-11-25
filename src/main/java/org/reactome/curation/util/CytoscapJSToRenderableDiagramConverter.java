@@ -3,15 +3,19 @@ package org.reactome.curation.util;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.io.InputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.gk.graphEditor.PathwayEditor;
 import org.gk.pathwaylayout.PathwayDiagramGeneratorViaAT;
@@ -46,6 +50,8 @@ import org.springframework.stereotype.Component;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
  * This class is responsible for converting Cytoscape.js JSON representations of biological pathways to the Reactome Diagram XML format.
@@ -67,6 +73,12 @@ public class CytoscapJSToRenderableDiagramConverter {
     private final int COMPARTMENT_SHIFT = 35;
     // In cytoscape coordinates (before SCALE); the diagram reaction box is 12 wide after scaling
     private static final int REACTION_STUB_LENGTH = 30;
+    // Class of the point nodes the curator tool frontend creates when a reaction is expanded for
+    // editing (see EDGE_POINT_CLASS in curator-tool-frontend). Their ids are "<reactionDbId>:<x>_<y>".
+    private static final String EDGE_POINT_CLASS = "edge_point";
+    // Absolute points of an edge collapsed from a chain through edge point nodes. Set by
+    // collapseEdgePoints() and used by positionsFromRelativeToAbsolute().
+    private static final String COLLAPSED_POINTS_KEY = "_collapsedPoints";
     
     @Autowired
     private ObjectMapper objectMapper;
@@ -136,6 +148,8 @@ public class CytoscapJSToRenderableDiagramConverter {
         // excessive edge-crossing), so only the internal id unambiguously identifies which drawn
         // occurrence a modification mark (handleModifications() below) belongs to.
         Map<Integer, Renderable> idToRenderable = new java.util.HashMap<>();
+        // Positions of edge point nodes (bend points and input/output hubs) keyed by their ids
+        Map<String, Point> edgePointToPosition = new HashMap<>();
         if (nodes.isArray()) {
             // Handle compartments in the second pass.
             Map<Integer, List<JsonNode>> id2Compartment = new java.util.HashMap<>();
@@ -148,6 +162,16 @@ public class CytoscapJSToRenderableDiagramConverter {
                 String displayName = data.path("displayName").asText("");
                 String classes = node.path("classes").asText("");
                 
+                // Edge point nodes also have the "reaction" class: check them first.
+                if (Arrays.asList(classes.split("\\s+")).contains(EDGE_POINT_CLASS)) {
+                    JsonNode position = node.path("position");
+                    if (position.has("x") && position.has("y"))
+                        edgePointToPosition.put(id, new Point((int) position.path("x").asDouble(),
+                                                              (int) position.path("y").asDouble()));
+                    else
+                        logger.error("Edge point node {} has no position.", id);
+                    continue;
+                }
                 // The following types of nodes are not handled for now
                 if (classes.contains("reaction")) {
                     String reactionId = data.path("reactionId").asText("");
@@ -254,6 +278,7 @@ public class CytoscapJSToRenderableDiagramConverter {
             // every other reaction drawn since.
             HyperEdge edge = null;
             try {
+                edgesForReaction = collapseEdgePoints(edgesForReaction, reactionNode, edgePointToPosition, idToRenderable);
                 edge = convertEdges(edgesForReaction, reactionNode, idToRenderable);
             }
             catch (Exception e) {
@@ -930,11 +955,180 @@ public class CytoscapJSToRenderableDiagramConverter {
     
 
     /**
+     * A reaction saved while expanded for editing in the curator tool is drawn through edge point nodes,
+     * e.g. entity -> hub -> reaction, where the hub is shared by all inputs (or outputs). Collapse each such
+     * chain into one edge between the entity and the reaction node that keeps the edge point positions
+     * as its points, the same as the frontend does when the reaction is collapsed. The hub positions
+     * then become the shared input/output points of the reaction backbone.
+     * Edges without edge points are returned as they are. A chain that cannot be followed to the reaction
+     * node is returned as it is, and dropped later with an error.
+     */
+    private List<JsonNode> collapseEdgePoints(List<JsonNode> edges,
+                                              JsonNode reactionNode,
+                                              Map<String, Point> edgePointToPosition,
+                                              Map<Integer, Renderable> idToRenderable) {
+        if (edgePointToPosition.isEmpty())
+            return edges;
+        String rxtNodeId = reactionNode.path("data").path("id").asText();
+        List<JsonNode> rtn = new ArrayList<>();
+        Map<String, List<JsonNode>> nodeToEdges = new HashMap<>();
+        List<JsonNode> terminalEdges = new ArrayList<>();
+        for (JsonNode e : edges) {
+            String source = e.path("data").path("source").asText();
+            String target = e.path("data").path("target").asText();
+            boolean isSourcePoint = edgePointToPosition.containsKey(source);
+            boolean isTargetPoint = edgePointToPosition.containsKey(target);
+            if (!isSourcePoint && !isTargetPoint) {
+                rtn.add(e);
+                continue;
+            }
+            nodeToEdges.computeIfAbsent(source, k -> new ArrayList<>()).add(e);
+            nodeToEdges.computeIfAbsent(target, k -> new ArrayList<>()).add(e);
+            // An edge between an entity and an edge point is where a chain starts
+            String end = isSourcePoint ? target : source;
+            if (isSourcePoint != isTargetPoint && !end.equals(rxtNodeId))
+                terminalEdges.add(e);
+        }
+        if (nodeToEdges.isEmpty())
+            return edges;
+        for (JsonNode terminal : terminalEdges) {
+            JsonNode collapsed = collapseEdgeChain(terminal, reactionNode, rxtNodeId, nodeToEdges, edgePointToPosition, idToRenderable);
+            if (collapsed == null) {
+                logger.error("Cannot follow edge {} of reaction {} through edge points to the reaction node.",
+                             terminal.path("data").path("id").asText(),
+                             reactionNode.path("data").path("reactomeId").asText());
+                rtn.add(terminal);
+            }
+            else
+                rtn.add(collapsed);
+        }
+        return rtn;
+    }
+
+    private JsonNode collapseEdgeChain(JsonNode terminal,
+                                       JsonNode reactionNode,
+                                       String rxtNodeId,
+                                       Map<String, List<JsonNode>> nodeToEdges,
+                                       Map<String, Point> edgePointToPosition,
+                                       Map<Integer, Renderable> idToRenderable) {
+        if (!(terminal instanceof ObjectNode))
+            return null;
+        String source = terminal.path("data").path("source").asText();
+        String target = terminal.path("data").path("target").asText();
+        boolean isSourcePoint = edgePointToPosition.containsKey(source);
+        String entityId = isSourcePoint ? target : source;
+        String start = isSourcePoint ? source : target;
+        // Breadth-first search from the entity through edge points only to the reaction node
+        Map<String, String> parent = new HashMap<>();
+        Map<String, JsonNode> viaEdge = new HashMap<>();
+        parent.put(entityId, null);
+        parent.put(start, entityId);
+        viaEdge.put(start, terminal);
+        Deque<String> queue = new ArrayDeque<>();
+        queue.add(start);
+        boolean found = false;
+        while (!queue.isEmpty() && !found) {
+            String current = queue.poll();
+            for (JsonNode e : nodeToEdges.getOrDefault(current, Collections.emptyList())) {
+                String eSource = e.path("data").path("source").asText();
+                String next = eSource.equals(current) ? e.path("data").path("target").asText() : eSource;
+                if (parent.containsKey(next))
+                    continue;
+                if (next.equals(rxtNodeId)) {
+                    parent.put(next, current);
+                    viaEdge.put(next, e);
+                    found = true;
+                    break;
+                }
+                if (edgePointToPosition.containsKey(next)) {
+                    parent.put(next, current);
+                    viaEdge.put(next, e);
+                    queue.add(next);
+                }
+            }
+        }
+        if (!found)
+            return null;
+        Renderable entity = null;
+        try {
+            entity = idToRenderable.get(Integer.parseInt(entityId));
+        }
+        catch (NumberFormatException e) {
+            // Handled below
+        }
+        JsonNode reactionPosition = reactionNode.path("position");
+        if (entity == null || entity.getPosition() == null || !reactionPosition.has("x") || !reactionPosition.has("y"))
+            return null;
+        // Points from the reaction to the entity, and the classes of all edges in the chain
+        List<Point> points = new ArrayList<>();
+        Set<String> chainClasses = new LinkedHashSet<>();
+        for (String nodeId = rxtNodeId; nodeId != null; nodeId = parent.get(nodeId)) {
+            Point p;
+            if (nodeId.equals(rxtNodeId))
+                p = new Point((int) reactionPosition.path("x").asDouble(), (int) reactionPosition.path("y").asDouble());
+            else if (nodeId.equals(entityId))
+                p = new Point(entity.getPosition());
+            else
+                p = new Point(edgePointToPosition.get(nodeId));
+            if (points.isEmpty() || !points.get(points.size() - 1).equals(p))
+                points.add(p);
+            JsonNode e = viaEdge.get(nodeId);
+            if (e != null)
+                chainClasses.addAll(Arrays.asList(e.path("classes").asText("").trim().split("\\s+")));
+        }
+        String roleClass = getChainRoleClass(terminal.path("data").path("role").asText(""), chainClasses);
+        if (roleClass == null)
+            return null;
+        boolean isOutput = roleClass.equals("production");
+        if (!isOutput)
+            Collections.reverse(points); // From the entity to the reaction
+        ObjectNode collapsed = ((ObjectNode) terminal).deepCopy();
+        collapsed.put("classes", roleClass + " reaction");
+        ObjectNode data = (ObjectNode) collapsed.path("data");
+        data.put("id", data.path("id").asText() + "_collapsed");
+        data.put("source", isOutput ? rxtNodeId : entityId);
+        data.put("target", isOutput ? entityId : rxtNodeId);
+        data.remove(Arrays.asList("distances", "weights", "sourceEndpoint", "targetEndpoint"));
+        // The frontend keeps the stoichiometry on the segment next to the entity, i.e. the terminal edge.
+        ArrayNode pointsNode = data.putArray(COLLAPSED_POINTS_KEY);
+        for (Point p : points)
+            pointsNode.addArray().add(p.x).add(p.y);
+        return collapsed;
+    }
+
+    /**
+     * Segments inside a chain are given the input classes by the frontend to hide their arrows, so use
+     * the role recorded in the edge data first, then fall back to the classes with the same priority as
+     * HyperEdge.getEdgeType() in the frontend.
+     */
+    private String getChainRoleClass(String role, Set<String> chainClasses) {
+        switch (role) {
+            case "input": return "consumption";
+            case "output": return "production";
+            case "catalystActivity": return "catalysis";
+            case "regulatedBy":
+                return chainClasses.contains("negative-regulation") ? "negative-regulation" : "positive-regulation";
+        }
+        for (String cls : new String[] {"positive-regulation", "negative-regulation", "catalysis", "production", "consumption"}) {
+            if (chainClasses.contains(cls))
+                return cls;
+        }
+        return null;
+    }
+
+    /**
      * Convert Cytoscape.js-style edge relative positions into absolute coordinates.
      */
     private List<Point> positionsFromRelativeToAbsolute(JsonNode edge, 
                                                        JsonNode reactionNode,
                                                        Map<Integer, Renderable> id2node) {
+        JsonNode collapsedPoints = edge.path("data").path(COLLAPSED_POINTS_KEY);
+        if (collapsedPoints.isArray()) {
+            List<Point> points = new ArrayList<>();
+            for (JsonNode p : collapsedPoints)
+                points.add(new Point(p.path(0).asInt(), p.path(1).asInt()));
+            return points;
+        }
         
         // Get source and target nodes
         String sourceId = edge.path("data").path("source").asText();

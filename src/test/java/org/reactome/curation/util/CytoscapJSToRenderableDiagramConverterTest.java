@@ -3,6 +3,7 @@ package org.reactome.curation.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.awt.Point;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -42,6 +43,18 @@ class CytoscapJSToRenderableDiagramConverterTest {
     private static String edge(String id, long reactionDbId, String source, String target, String cls) {
         return "{\"data\":{\"id\":\"" + id + "\",\"reactomeId\":" + reactionDbId +
                ",\"source\":\"" + source + "\",\"target\":\"" + target + "\"},\"classes\":\"" + cls + "\"}";
+    }
+
+    private static String edgePoint(long reactionDbId, String role, int x, int y) {
+        return "{\"data\":{\"id\":\"" + reactionDbId + ":" + x + "_" + y + "\",\"reactomeId\":" + reactionDbId +
+               "},\"position\":{\"x\":" + x + ",\"y\":" + y + "},\"classes\":\"" + role + " edge_point reaction\"}";
+    }
+
+    private static String chainEdge(long reactionDbId, String source, String target, String cls, String role, Integer stoichiometry) {
+        return "{\"data\":{\"id\":\"" + source + "--" + target + "\",\"reactomeId\":" + reactionDbId +
+               ",\"source\":\"" + source + "\",\"target\":\"" + target + "\",\"role\":\"" + role + "\"" +
+               (stoichiometry == null ? "" : ",\"stoichiometry\":" + stoichiometry) +
+               "},\"classes\":\"" + cls + "\"}";
     }
 
     private RenderablePathway convert(String nodes, String edges) throws Exception {
@@ -162,5 +175,57 @@ class CytoscapJSToRenderableDiagramConverterTest {
         List<RenderableReaction> reactions = reactions(diagram);
         assertEquals(1, reactions.size());
         assertEquals(100L, reactions.get(0).getReactomeId().longValue());
+    }
+
+    /**
+     * A reaction saved while expanded in the curator tool (e.g. WNT, 3858498, saved on 2026-11-23) has its
+     * edges drawn through edge point nodes: entity -> input hub -> reaction -> output hub -> entity. All of
+     * these edges were dropped before.
+     */
+    @Test
+    void followsEdgesThroughEdgePointHubs() throws Exception {
+        String inputHub = "100:200_200";
+        String outputHub = "100:400_200";
+        String catalystBend = "100:300_400";
+        String nodes = String.join(",",
+                protein(1, 11L, 100, 100),
+                protein(2, 12L, 100, 300),
+                protein(3, 13L, 500, 100),
+                protein(4, 14L, 500, 300),
+                protein(5, 15L, 200, 500),
+                reaction(100L, 300, 200),
+                edgePoint(100L, "input", 200, 200),
+                edgePoint(100L, "output", 400, 200),
+                edgePoint(100L, "helper", 300, 400));
+        // Segments inside a chain get the input classes from the frontend; only "role" tells what they are.
+        String edges = String.join(",",
+                chainEdge(100L, "1", inputHub, "consumption incoming reaction", "input", null),
+                chainEdge(100L, "2", inputHub, "consumption incoming reaction", "input", 2),
+                chainEdge(100L, inputHub, "reaction_100", "reaction input incoming consumption", "input", null),
+                chainEdge(100L, "reaction_100", outputHub, "consumption incoming reaction", "output", null),
+                chainEdge(100L, outputHub, "3", "production outgoing reaction", "output", 3),
+                chainEdge(100L, outputHub, "4", "production outgoing reaction", "output", null),
+                chainEdge(100L, "5", catalystBend, "consumption incoming reaction", "catalystActivity", null),
+                chainEdge(100L, catalystBend, "reaction_100", "catalysis incoming reaction", "catalystActivity", null));
+        RenderablePathway diagram = convert(nodes, edges);
+        List<RenderableReaction> reactions = reactions(diagram);
+        assertEquals(1, reactions.size());
+        RenderableReaction r = reactions.get(0);
+        assertEquals(2, r.getInputNodes().size());
+        assertEquals(2, r.getOutputNodes().size());
+        assertEquals(1, r.getHelperNodes().size());
+        // The hubs are the shared input/output points of the backbone (coordinates scaled down by 2)
+        List<?> backbone = r.getBackbonePoints();
+        assertTrue(backbone.contains(new Point(100, 100)), "No input hub in backbone: " + backbone);
+        assertTrue(backbone.contains(new Point(200, 100)), "No output hub in backbone: " + backbone);
+        // The catalyst keeps its bend point
+        List<?> helperPoints = (List<?>) r.getHelperPoints().get(0);
+        assertTrue(helperPoints.contains(new Point(150, 200)), "No bend point for catalyst: " + helperPoints);
+        int inputStoichiometry = r.getInputNodes().stream()
+                .mapToInt(n -> r.getInputStoichiometry((org.gk.render.Node) n)).max().getAsInt();
+        int outputStoichiometry = r.getOutputNodes().stream()
+                .mapToInt(n -> r.getOutputStoichiometry((org.gk.render.Node) n)).max().getAsInt();
+        assertEquals(2, inputStoichiometry);
+        assertEquals(3, outputStoichiometry);
     }
 }
