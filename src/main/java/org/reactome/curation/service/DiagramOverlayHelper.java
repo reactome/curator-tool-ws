@@ -175,6 +175,8 @@ public class DiagramOverlayHelper {
             }
             it.remove();
         }
+        // Must run before the overlay loop below, so it sees only what curators drew.
+        markDrawnDiseaseComponents(diseaseReactionIds);
         // Go over all disease reactions
         for (Long diseaseRxtId : diseaseReactionIds) {
             if (id2comp.containsKey(diseaseRxtId))
@@ -189,6 +191,56 @@ public class DiagramOverlayHelper {
         diagram.setAttributeValue("crossedComponents", new ArrayList<>(crossedComponents));
         diagram.setAttributeValue("overlaidComponents", new ArrayList<>(overlaidComponents));
         diagram.setAttributeValue("lofNodes", new ArrayList<>(lofNodes));
+    }
+
+    /**
+     * Colors the disease reactions curators drew by hand on the shared diagram, and their disease
+     * entities, with the disease line color.
+     *
+     * The diagram converter (diagram-converter *.CT) sets a diagram object's isDisease flag, which
+     * is what makes the web diagram draw it red, from one thing only: a reddish lineColor in the
+     * diagram XML (Color.isReddish(): r > 248, g < 60, b < 60). Being listed in diseaseComponents
+     * does NOT set it; the converter only uses that list to keep the object from being faded out.
+     * overlayReaction() has always set the line color on what it creates, so automatically overlaid
+     * disease reactions (and their replacement disease nodes) came out red. But a reaction drawn by
+     * hand is skipped by the overlay (it is already in id2comp) and was never colored. Gain-of-function
+     * reactions have no normalReaction to overlay, so they can only be drawn by hand, and they were
+     * shown on the disease diagram unfaded but in normal colors.
+     *
+     * Only nodes whose PhysicalEntity has a disease value are colored. A drawn disease reaction
+     * usually also has normal participants (a wild-type partner, ATP, ...), which reactome.org
+     * draws normally; coloring every connected node would mark them as disease too.
+     *
+     * This mutates only this disease pathway's copy of the diagram (PathwayDiagramOverlayer clones
+     * the diagram per represented pathway), so the normal pathway's diagram and the stored Cytoscape
+     * JSON keep their original colors. A reaction that is also under the normal pathway is part of
+     * normalComponents and is left alone.
+     */
+    private void markDrawnDiseaseComponents(Collection<Long> diseaseReactionIds) {
+        Set<Node> candidateNodes = new HashSet<>();
+        for (Renderable r : diseaseComponents) {
+            if (!(r instanceof HyperEdge) || r instanceof FlowLine)
+                continue;
+            if (r.getReactomeId() == null || !diseaseReactionIds.contains(r.getReactomeId()))
+                continue;
+            if (normalComponents.contains(r))
+                continue;
+            r.setLineColor(DefaultRenderConstants.DEFAULT_DISEASE_LINE_COLOR);
+            for (Node node : ((HyperEdge) r).getConnectedNodes()) {
+                if (node.getReactomeId() != null && !(node instanceof ProcessNode))
+                    candidateNodes.add(node);
+            }
+        }
+        if (candidateNodes.isEmpty())
+            return;
+        Set<Long> candidateIds = candidateNodes.stream()
+                .map(Renderable::getReactomeId)
+                .collect(Collectors.toSet());
+        Set<Long> diseaseEntityIds = curationRepository.fetchDiseaseEntityIds(candidateIds);
+        for (Node node : candidateNodes) {
+            if (diseaseEntityIds.contains(node.getReactomeId()))
+                node.setLineColor(DefaultRenderConstants.DEFAULT_DISEASE_LINE_COLOR);
+        }
     }
 
     /**
