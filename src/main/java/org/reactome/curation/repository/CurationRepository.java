@@ -1458,6 +1458,27 @@ public class CurationRepository {
     }
 
     /**
+     * Fetch the subset of the given dbIds that are PhysicalEntities with a disease value, i.e. the
+     * mutant / disease forms of an entity. Used to decide which nodes of a curator-drawn disease
+     * reaction should be rendered as disease (red) in a disease pathway diagram.
+     * @param dbIds candidate entity dbIds
+     * @return the dbIds among them whose PhysicalEntity has at least one disease
+     */
+    public Set<Long> fetchDiseaseEntityIds(Collection<Long> dbIds) {
+        if (dbIds == null || dbIds.isEmpty())
+            return new HashSet<>();
+        String cypher =
+                "MATCH (pe:PhysicalEntity)-[:disease]->() " +
+                "WHERE pe.dbId IN $ids " +
+                "RETURN DISTINCT pe.dbId AS dbId";
+        Collection<Long> ids = neo4jClient.query(cypher)
+                .bind(new ArrayList<>(dbIds)).to("ids")
+                .fetchAs(Long.class)
+                .all();
+        return new HashSet<>(ids);
+    }
+
+    /**
      * Get a list of SimpleInstance objects matching the given filter criteria.
      * Primitive-attribute conditions become WHERE clauses; relationship-attribute
      * IS_NULL checks use a NOT-exists pattern predicate; all other relationship
