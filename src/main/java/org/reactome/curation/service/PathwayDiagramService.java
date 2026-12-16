@@ -148,6 +148,19 @@ public class PathwayDiagramService {
     public Set<Long> exportPathwayDiagramJSON(Long pathwayDiagramId, JsonNode cytoscapeJSON) throws Exception {
         this.initGraphConvertObjects();
         RenderablePathway diagram = converter.convert(cytoscapeJSON, pathwayDiagramId);
+        return exportPathwayDiagramJSON(pathwayDiagramId, diagram);
+    }
+
+    /**
+     * Generates the pathway-browser JSON files (diagram and graph) for an already-built diagram, e.g. one parsed
+     * from diagram XML with org.gk.persistence.DiagramGKBReader#openDiagram(String), into diagram_graph_dir. Same
+     * as the Cytoscape JSON overload after its conversion: one pair of files per represented pathway, with
+     * disease overlays when the diagram represents more than one pathway. Used by the slicing tool to produce
+     * the files for a slice's diagram XML without MySQL.
+     * @return the dbIds drawn in the diagram (and its overlays)
+     */
+    public Set<Long> exportPathwayDiagramJSON(Long pathwayDiagramId, RenderablePathway diagram) throws Exception {
+        this.initGraphConvertObjects();
         diagram.setReactomeDiagramId(pathwayDiagramId); // Just in case this is not set
         // Step 1: Check if there is any need to create an overlay
         PathwayDiagram pathwayDiagram = (PathwayDiagram) curationService.findById(pathwayDiagramId);
