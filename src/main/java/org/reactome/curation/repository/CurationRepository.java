@@ -1013,6 +1013,20 @@ public class CurationRepository {
      * @return null if no node exists for dbId
      */
     public SimpleInstance findInstanceFast(Long dbId, String schemaClassName, List<CurationAttribute> attributes) throws ClassNotFoundException {
+        return findInstancesFast(List.of(dbId), schemaClassName, attributes).get(dbId);
+    }
+
+    /**
+     * Batch version of findInstanceFast(): loads several instances of the same schema class with one query, each
+     * exactly as findInstanceFast() would (findInstanceFast() is this with one dbId). Used by the slicing tool,
+     * which otherwise needs one round trip per instance.
+     *
+     * @param dbIds instances of schemaClassName
+     * @return dbId -> instance, for the dbIds found
+     */
+    @SuppressWarnings("unchecked")
+    public Map<Long, SimpleInstance> findInstancesFast(Collection<Long> dbIds, String schemaClassName,
+                                                      List<CurationAttribute> attributes) throws ClassNotFoundException {
         String javaClassName = SCHEMA_CLASS_NAME_ALIASES.getOrDefault(schemaClassName, schemaClassName);
         Class<?> cls = Class.forName(DatabaseObject.class.getPackageName() + "." + javaClassName);
         Map<String, Relationship> field2rel = getField2rel(cls);
@@ -1028,7 +1042,8 @@ public class CurationRepository {
                 scalarAttributes.add(attribute);
         }
 
-        StringBuilder cypher = new StringBuilder("MATCH (n:DatabaseObject) WHERE n.dbId = $dbId ");
+        // With several nodes, each WITH ... collect() below groups by n, so every node gets its own lists
+        StringBuilder cypher = new StringBuilder("MATCH (n:DatabaseObject) WHERE n.dbId IN $dbIds ");
         List<String> aliases = new ArrayList<>();
         for (int i = 0; i < relAttributes.size(); i++) {
             Relationship rel = field2rel.get(relAttributes.get(i).getName());
@@ -1052,43 +1067,46 @@ public class CurationRepository {
                     .append(alias).append(" ");
             aliases.add(alias);
         }
-        cypher.append("RETURN properties(n) AS props");
+        cypher.append("RETURN n.dbId AS dbId, properties(n) AS props");
         for (String alias : aliases)
             cypher.append(", ").append(alias);
 
-        Optional<Map<String, Object>> rowOpt = neo4jClient.query(cypher.toString()).bind(dbId).to("dbId").fetch().one();
-        if (rowOpt.isEmpty())
-            return null;
-        Map<String, Object> row = rowOpt.get();
-        Map<String, Object> props = (Map<String, Object>) row.get("props");
-        if (props == null)
-            return null; // dbId matched but node has no properties at all - shouldn't happen
+        Collection<Map<String, Object>> rows = neo4jClient.query(cypher.toString())
+                .bind(new ArrayList<>(dbIds)).to("dbIds").fetch().all();
+        Map<Long, SimpleInstance> dbId2instance = new HashMap<>();
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> props = (Map<String, Object>) row.get("props");
+            if (props == null || row.get("dbId") == null)
+                continue; // dbId matched but node has no properties at all - shouldn't happen
+            Long dbId = Long.parseLong(row.get("dbId").toString());
 
-        SimpleInstance instance = new SimpleInstance();
-        instance.setDbId(dbId);
-        instance.setSchemaClassName(schemaClassName);
-        Object displayName = props.get("displayName");
-        instance.setDisplayName(displayName == null ? null : displayName.toString());
+            SimpleInstance instance = new SimpleInstance();
+            instance.setDbId(dbId);
+            instance.setSchemaClassName(schemaClassName);
+            Object displayName = props.get("displayName");
+            instance.setDisplayName(displayName == null ? null : displayName.toString());
 
-        for (CurationAttribute attribute : scalarAttributes) {
-            Object value = props.get(attribute.getName());
-            if (value != null)
-                instance.setAttribute(attribute.getName(),
-                                      coerceToFieldType(cls, attribute.getName(), value));
+            for (CurationAttribute attribute : scalarAttributes) {
+                Object value = props.get(attribute.getName());
+                if (value != null)
+                    instance.setAttribute(attribute.getName(),
+                                          coerceToFieldType(cls, attribute.getName(), value));
+            }
+
+            for (int i = 0; i < relAttributes.size(); i++) {
+                CurationAttribute attribute = relAttributes.get(i);
+                List<SimpleInstance> shells = toShellList(row.get(aliases.get(i)));
+                if (shells.isEmpty())
+                    continue;
+                if (isCollectionField(cls, attribute.getName()))
+                    instance.setAttribute(attribute.getName(), shells);
+                else
+                    instance.setAttribute(attribute.getName(), shells.get(0));
+            }
+            fillAuthorNameFromAuthors(cls, instance);
+            dbId2instance.put(dbId, instance);
         }
-
-        for (int i = 0; i < relAttributes.size(); i++) {
-            CurationAttribute attribute = relAttributes.get(i);
-            List<SimpleInstance> shells = toShellList(row.get(aliases.get(i)));
-            if (shells.isEmpty())
-                continue;
-            if (isCollectionField(cls, attribute.getName()))
-                instance.setAttribute(attribute.getName(), shells);
-            else
-                instance.setAttribute(attribute.getName(), shells.get(0));
-        }
-        fillAuthorNameFromAuthors(cls, instance);
-        return instance;
+        return dbId2instance;
     }
 
     /**

@@ -131,6 +131,42 @@ public class CurationService {
      * findById()+DatabaseObjectInstanceConverter.convert() path - this must never make an
      * instance less loadable than before, only faster for the common case.
      */
+    /**
+     * Batch version of findInstanceFast(Long): one query for the schema classes of all dbIds, then one query per
+     * schema class. Used by the slicing tool, which otherwise needs two round trips per instance. Returns what it
+     * could load; for a dbId missing from the result (unknown class, no schema attributes, an error), the caller
+     * should fall back to the single-instance load, exactly as for findInstanceFast(Long).
+     *
+     * @return dbId -> instance
+     */
+    public Map<Long, SimpleInstance> findInstancesFast(Collection<Long> dbIds) {
+        Map<Long, SimpleInstance> rtn = new HashMap<>();
+        if (dbIds == null || dbIds.isEmpty())
+            return rtn;
+        Map<String, List<Long>> class2ids = new HashMap<>();
+        try {
+            curationRepository.fetchSchemaClasses(new ArrayList<>(dbIds))
+                              .forEach((dbId, cls) -> class2ids.computeIfAbsent(cls, k -> new ArrayList<>()).add(dbId));
+        }
+        catch (Exception e) {
+            logger.warn("findInstancesFast: cannot fetch schema classes: " + e.getMessage());
+            return rtn;
+        }
+        for (Map.Entry<String, List<Long>> entry : class2ids.entrySet()) {
+            try {
+                List<CurationAttribute> attributes = getAttributes(entry.getKey());
+                if (attributes.isEmpty())
+                    continue;
+                rtn.putAll(curationRepository.findInstancesFast(entry.getValue(), entry.getKey(), attributes));
+            }
+            catch (Exception e) {
+                logger.warn("findInstancesFast failed for " + entry.getValue().size() + " " + entry.getKey() +
+                            " instances: " + e.getMessage());
+            }
+        }
+        return rtn;
+    }
+
     public SimpleInstance findInstanceFast(Long dbId) {
         try {
             Map<Long, String> id2class = curationRepository.fetchSchemaClasses(List.of(dbId));
